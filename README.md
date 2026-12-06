@@ -20,6 +20,8 @@ A Raspberry Pi handles the microphone, speaker and servo. All the heavy work (sp
 - [Install on the Pi](#install-on-the-pi)
 - [Run it](#run-it)
 - [Moving eye](#moving-eye)
+- [Moving body](#moving-body)
+- [Second prop on the same Pi](#second-prop-on-the-same-pi)
 - [Sidekick parrot](#sidekick-parrot)
 - [Song mode](#song-mode)
 - [Personality](#personality)
@@ -39,6 +41,7 @@ A Raspberry Pi handles the microphone, speaker and servo. All the heavy work (sp
 - **Optional web search** through the [Brave Search API](https://brave.com/search/api/), with SafeSearch set to strict.
 - **Self-muting.** The mic is muted while the prop speaks so it doesn't answer itself.
 - **Optional moving eye** on two servos (side to side and up and down) that glances around while the prop talks.
+- **Optional moving body** on one servo (e.g. a turning torso) that sways while the prop talks.
 - **Optional LED eyes** that light while the prop talks.
 - **Sidekick parrot.** A second character on the same Pi and speaker, with its own beak servo, that chimes in with sarcastic one-liners after the main prop speaks.
 - **Song mode.** A trigger phrase or a button makes the prop perform a song from a WAV file, ChatterPi-style, then return to conversation.
@@ -68,6 +71,7 @@ A Raspberry Pi handles the microphone, speaker and servo. All the heavy work (sp
 | LED eyes (optional) | GPIO 25 | Through a resistor. Set `eyes = ON` and `eyes_pin` in `config.ini`. |
 | Eye pan servo (optional) | GPIO 12 | Side to side. Set in `[EYE_SERVOS]`; see [Moving eye](#moving-eye). |
 | Eye tilt servo (optional) | GPIO 13 | Up and down. |
+| Body servo (optional) | GPIO 19 | Set in `[BODY]`; see [Moving body](#moving-body). |
 | Parrot beak servo (optional) | GPIO 21 | Set in `[PARROT]`; see [Sidekick parrot](#sidekick-parrot). |
 
 ## Server setup
@@ -258,6 +262,7 @@ You'll see `Connected to ...`, then `You:` and `Prop:` lines as the conversation
 | `--list-devices` | Print audio devices and exit. |
 | `--parrot-test` | Step the parrot's beak through its positions and exit. |
 | `--sing` | Play the song once with jaw and eye, then exit. No server needed. |
+| `--body-test` | Swing the body servo to both ends of its range and back, then exit. |
 | `--eye-test [pan\|tilt]` | Move the eye servos through their range and exit. Add `pan` or `tilt` to move just that one. |
 | `--jaw-test` | Step the jaw through its positions and exit. |
 | `--debug` | Print every event the server sends, plus a mic level meter once a second. |
@@ -304,6 +309,58 @@ python3 talking_prop.py --eye-test
 ```
 
 It looks left, right, up, down, then around the corners, and centres. To test one servo on its own, use `--eye-test pan` or `--eye-test tilt`; the other servo gets no signal. If a direction is reversed, set `pan_reverse = ON` or `tilt_reverse = ON`. If the eye hits the edge of the socket, lower `pan_range` or `tilt_range`, or narrow the pulse widths. `min_hold` and `max_hold` set how long it holds each glance.
+
+## Moving body
+
+One more servo, such as a torso that turns, sways to random spots while the prop talks, then returns to centre and goes limp (so it doesn't buzz) when it stops. It never moves while the prop is quiet. It works alongside the jaw and the moving eye.
+
+```ini
+[BODY]
+enabled = ON
+pin = 19
+servo_min = 1200
+servo_max = 1800
+range = 0.8
+speed = 0.15
+```
+
+Find the ends of its travel first with `pigs s 19 <us>` (then `pigs s 19 0`), and use the widest pulses that don't hit anything or make the servo hum; the centre is halfway between them. Then check it:
+
+```bash
+python3 talking_prop.py --body-test
+```
+
+- **`range`**: how much of that travel it uses (0 to 1).
+- **`speed`**: how quickly it moves to each spot; 0.05 is slow and smooth, 0.35 is snappy.
+- **`min_hold`/`max_hold`**: seconds it holds each spot.
+- **`reverse = ON`** flips the direction.
+
+## Second prop on the same Pi
+
+One Pi and one copy of the code can run different props: each gets its own config and persona file, and its own service. For example, a Tom Servo-style robot with a mouth servo on GPIO 18 and a torso servo on GPIO 19:
+
+```bash
+cp config.tomservo.example.ini config-tomservo.ini     # set the mouth and torso pulses
+cp persona.tomservo.example.txt persona-tomservo.txt
+python3 talking_prop.py --config config-tomservo.ini --jaw-test
+python3 talking_prop.py --config config-tomservo.ini --body-test
+```
+
+Edit `User`, `WorkingDirectory` and `--url` in `tomservo.service`, then install it:
+
+```bash
+sudo cp tomservo.service /etc/systemd/system/
+sudo systemctl daemon-reload
+```
+
+Run one prop at a time; they share the speaker, mic and server connection. To switch:
+
+```bash
+sudo systemctl disable --now talking-prop && sudo systemctl enable --now tomservo   # to Tom Servo
+sudo systemctl disable --now tomservo && sudo systemctl enable --now talking-prop   # back
+```
+
+`enable` makes the choice stick across reboots. Each prop's voice comes from the server: set the server's default reference voice to one of them and pass `--voice <path on the server>` in the other's service (see [Voices](#voices)).
 
 ## Sidekick parrot
 

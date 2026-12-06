@@ -449,6 +449,39 @@ def test_eye_test_single_servo(monkeypatch):
     assert tp.parse_args(["--eye-test", "tilt"]).eye_test == "tilt"
 
 
+def test_body_config_and_movement_only_while_talking(tmp_path):
+    off = tp.load_body_config("/nonexistent.ini")
+    assert off["enabled"] is False and off["tilt_pin"] == 0
+    ini = tmp_path / "config.ini"
+    ini.write_text("[BODY]\nenabled = ON\npin = 26\nservo_min = 1200\nservo_max = 1800\n"
+                   "range = 0.6\nreverse = ON\nspeed = 0.3\n")
+    cfg = tp.load_body_config(str(ini))
+    assert cfg["enabled"] and (cfg["pan_pin"], cfg["pan_min"], cfg["pan_max"]) == (26, 1200, 1800)
+    assert cfg["pan_range"] == 0.6 and cfg["pan_reverse"] and cfg["ease"] == 0.3
+    cfg.update(min_hold=0.1, max_hold=0.2)
+    body = tp.Eyes(cfg, enabled=False, rng=__import__("random").Random(2))
+    body.active = True
+    body.pan = FakeServo()  # tilt stays None: pan only
+    eyes = make_eyes()
+    movers = tp.Movers([eyes, body, None])
+    assert movers.active and len(movers.parts) == 2
+    worker = threading.Thread(target=movers.run, daemon=True)
+    worker.start()
+    time.sleep(0.3)
+    assert body.pan.history == []  # still while quiet
+    movers.set_talking(True)
+    time.sleep(1.0)
+    moving = [v for v in body.pan.history if v is not None]
+    assert moving and max(abs(v) for v in moving) <= 0.6 + 1e-9
+    movers.set_talking(False)
+    time.sleep(2.5)
+    assert body.pan.value is None and eyes.pan.value is None  # centred and released
+    movers.stop.set()
+    worker.join(3)
+    assert not worker.is_alive()
+    assert tp.parse_args(["--body-test"]).body_test
+
+
 # ---------------------------------------------------------------- song mode
 import types
 import wave

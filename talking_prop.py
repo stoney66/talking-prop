@@ -98,6 +98,35 @@ def load_eye_config(path):
     }
 
 
+def load_body_config(path):
+    """Settings for an optional body servo from [BODY] (e.g. a torso that turns while talking).
+
+    Returned in the eye's format with only the pan axis, so the eye's code drives it.
+    """
+    cfg = configparser.ConfigParser()
+    cfg.read(path)
+    sec = cfg["BODY"] if cfg.has_section("BODY") else {}
+
+    def num(key, default, kind=int):
+        try:
+            return kind(sec.get(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": str(sec.get("enabled", "OFF")).upper() == "ON",
+        "pan_pin": num("pin", 19),
+        "pan_min": num("servo_min", 1000),
+        "pan_max": num("servo_max", 2000),
+        "pan_range": min(1.0, max(0.0, num("range", 0.8, float))),
+        "pan_reverse": str(sec.get("reverse", "OFF")).upper() == "ON",
+        "tilt_pin": 0, "tilt_min": 1000, "tilt_max": 2000, "tilt_range": 0.0, "tilt_reverse": False,
+        "min_hold": num("min_hold", 0.6, float),
+        "max_hold": num("max_hold", 2.0, float),
+        "ease": min(1.0, max(0.02, num("speed", 0.15, float))),
+    }
+
+
 def load_song_config(path):
     """Settings for song mode from the [SONG] section (off unless a file is set)."""
     cfg = configparser.ConfigParser()
@@ -345,6 +374,9 @@ class Jaw:
         self.servo = None
         self.eyes = None
         self.last_angle = None
+        self._lock = threading.Lock()  # the audio thread moves it, the watcher thread rests it
+        self._moves = 0
+        self._warned = False
         if not enabled:
             return
         from gpiozero import AngularServo, DigitalOutputDevice
@@ -384,24 +416,46 @@ class Jaw:
             return self.closed + step
         return self.closed
 
-    def move(self, angle):
-        if angle == self.last_angle:
-            return
-        self.last_angle = angle
-        if self.servo is not None:
+    def _set(self, angle):
+        """Set the servo (caller holds the lock). A servo glitch never stops the audio."""
+        try:
             self.servo.angle = angle
+        except Exception as exc:
+            self.last_angle = None  # try again on the next chunk
+            if not self._warned:
+                print("Servo on GPIO %d: %s" % (self.s["jaw_pin"], exc))
+                self._warned = True
+
+    def move(self, angle):
+        with self._lock:
+            if angle == self.last_angle:
+                return
+            self.last_angle = angle
+            self._moves += 1
+            if self.servo is not None:
+                self._set(angle)
 
     def speaking(self, on):
         if self.eyes is not None:
             self.eyes.on() if on else self.eyes.off()
 
     def rest(self):
-        """Close the jaw, then stop sending pulses so the servo does not buzz."""
+        """Close the jaw, then stop sending pulses so the servo does not buzz.
+
+        Runs on another thread than the audio, so it only lets go of the servo if no new
+        audio moved it in the meantime (letting go mid-move made pigpio reject the pulse).
+        """
         self.move(self.closed)
+        with self._lock:
+            moves = self._moves
         if self.servo is not None:
             time.sleep(0.15)
-            self.servo.angle = None
-        self.last_angle = None
+        with self._lock:
+            if self._moves != moves:
+                return  # speech started again: keep driving it
+            if self.servo is not None:
+                self._set(None)
+            self.last_angle = None
 
 
 # --------------------------------------------------------------------------
@@ -427,6 +481,7 @@ class Eyes:
         self.pos = [0.0, 0.0]
         self.target = [0.0, 0.0]
         self.drive = {"pan": True, "tilt": True}  # which servos get pulses (eye test can pick one)
+        self.ease = settings.get("ease", self.EASE)
         self.active = enabled and settings["enabled"]
         if not self.active:
             return
@@ -438,7 +493,9 @@ class Eyes:
             return Servo(settings[axis + "_pin"], initial_value=0, min_pulse_width=low / 1e6,
                          max_pulse_width=high / 1e6, pin_factory=factory)
 
-        self.pan, self.tilt = servo("pan"), servo("tilt")
+        # A pin of 0 means that axis isn't fitted (a body servo uses pan only).
+        self.pan = servo("pan") if settings["pan_pin"] else None
+        self.tilt = servo("tilt") if settings["tilt_pin"] else None
         self.release()
 
     def new_target(self):
@@ -451,25 +508,24 @@ class Eyes:
                 return target
 
     def write(self):
-        if self.pan is not None:
-            pan = -self.pos[0] if self.s["pan_reverse"] else self.pos[0]
-            tilt = -self.pos[1] if self.s["tilt_reverse"] else self.pos[1]
-            if self.drive["pan"]:
-                self.pan.value = max(-1.0, min(1.0, pan))
-            if self.drive["tilt"]:
-                self.tilt.value = max(-1.0, min(1.0, tilt))
+        pan = -self.pos[0] if self.s["pan_reverse"] else self.pos[0]
+        tilt = -self.pos[1] if self.s["tilt_reverse"] else self.pos[1]
+        if self.pan is not None and self.drive["pan"]:
+            self.pan.value = max(-1.0, min(1.0, pan))
+        if self.tilt is not None and self.drive["tilt"]:
+            self.tilt.value = max(-1.0, min(1.0, tilt))
 
     def release(self):
-        if self.pan is not None:
-            self.pan.value = None
-            self.tilt.value = None
+        for servo in (self.pan, self.tilt):
+            if servo is not None:
+                servo.value = None
 
     def step_towards_target(self):
         moved = False
         for axis in (0, 1):
             gap = self.target[axis] - self.pos[axis]
             if abs(gap) > 0.01:
-                self.pos[axis] += gap * self.EASE
+                self.pos[axis] += gap * self.ease
                 moved = True
             else:
                 self.pos[axis] = self.target[axis]
@@ -533,6 +589,29 @@ def eye_test(eyes, which="both"):
             time.sleep(eyes.STEP)
         time.sleep(0.3)
     eyes.release()
+
+
+class Movers:
+    """Several random movers (eye, body) driven as one: talking on/off, run, stop."""
+
+    def __init__(self, parts):
+        self.parts = [p for p in parts if p is not None and p.active]
+        self.active = bool(self.parts)
+        self.stop = threading.Event()
+
+    def set_talking(self, on):
+        for part in self.parts:
+            part.set_talking(on)
+
+    def run(self):
+        threads = [threading.Thread(target=part.run, daemon=True) for part in self.parts]
+        for thread in threads:
+            thread.start()
+        self.stop.wait()
+        for part in self.parts:
+            part.stop.set()
+        for thread in threads:
+            thread.join(2)
 
 
 # --------------------------------------------------------------------------
@@ -1196,6 +1275,8 @@ def parse_args(argv=None):
     p.add_argument("--parrot-test", action="store_true", help="step the parrot's beak through its positions and exit")
     p.add_argument("--sing", action="store_true",
                    help="play the [SONG] file once with the jaw and eye moving, then exit (no server needed)")
+    p.add_argument("--body-test", action="store_true",
+                   help="swing the [BODY] servo to both ends of its range and back, then exit")
     p.add_argument("--eye-test", nargs="?", const="both", choices=("pan", "tilt", "both"),
                    help="move the eye servos through their range and exit; "
                         "add pan or tilt to test just one (default both)")
@@ -1228,6 +1309,14 @@ def main():
     eyes = Eyes(load_eye_config(args.config), enabled=not args.no_servo)
     if args.eye_test:
         return eye_test(eyes, args.eye_test)
+    body = Eyes(load_body_config(args.config), enabled=not args.no_servo)
+    if args.body_test:
+        if not body.active:
+            raise SystemExit("Body servo is off. Set enabled = ON in the [BODY] section of config.ini.")
+        return eye_test(body, "pan")
+    movers = Movers([eyes, body])
+    if body.active:
+        print("Body servo on GPIO %d moves while talking" % body.s["pan_pin"])
     parrot = load_parrot_config(args.config, jaw.s)
     beak = None
     if parrot["enabled"] or args.parrot_test:
@@ -1243,13 +1332,13 @@ def main():
     if args.sing:
         if not song:
             raise SystemExit("No song. Set file = ... in the [SONG] section of config.ini.")
-        return sing_once(args, jaw, eyes if eyes.active else None, song)
+        return sing_once(args, jaw, movers if movers.active else None, song)
     if not args.url:
         raise SystemExit("No server URL. Pass --url ws://<server>:8765/v1/realtime or set TALKING_PROP_URL.")
     if parrot["enabled"]:
         print("Parrot %s on GPIO %d, chimes in after about %d%% of replies"
               % (parrot["name"], parrot["beak"]["jaw_pin"], parrot["chance"] * 100))
-    TalkingProp(args, jaw, eyes if eyes.active else None, song, parrot, beak).run()
+    TalkingProp(args, jaw, movers if movers.active else None, song, parrot, beak).run()
 
 
 def sing_once(args, jaw, eyes, song):
