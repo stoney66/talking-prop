@@ -124,6 +124,7 @@ def load_body_config(path):
         "min_hold": num("min_hold", 0.6, float),
         "max_hold": num("max_hold", 2.0, float),
         "ease": min(1.0, max(0.02, num("speed", 0.15, float))),
+        "step": min(0.2, max(0.02, num("update", 0.06, float))),
     }
 
 
@@ -377,6 +378,9 @@ class Jaw:
         self._lock = threading.Lock()  # the audio thread moves it, the watcher thread rests it
         self._moves = 0
         self._warned = False
+        self._wanted = None            # latest position asked for from the audio callback
+        self._wake = threading.Event()
+        self._worker = None
         if not enabled:
             return
         from gpiozero import AngularServo, DigitalOutputDevice
@@ -435,6 +439,28 @@ class Jaw:
             if self.servo is not None:
                 self._set(angle)
 
+    def request(self, angle):
+        """Move without blocking the caller (the audio callback).
+
+        Each servo write is a round trip to pigpiod that can wait behind other servos' writes;
+        done inside the audio callback, that wait makes the speech stutter. A small worker
+        thread does the write instead, always using the latest position asked for.
+        """
+        if self.servo is None:
+            self.move(angle)
+            return
+        self._wanted = angle
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._drive, daemon=True)
+            self._worker.start()
+        self._wake.set()
+
+    def _drive(self):
+        while True:
+            self._wake.wait()
+            self._wake.clear()
+            self.move(self._wanted)
+
     def speaking(self, on):
         if self.eyes is not None:
             self.eyes.on() if on else self.eyes.off()
@@ -481,7 +507,12 @@ class Eyes:
         self.pos = [0.0, 0.0]
         self.target = [0.0, 0.0]
         self.drive = {"pan": True, "tilt": True}  # which servos get pulses (eye test can pick one)
-        self.ease = settings.get("ease", self.EASE)
+        # Update period: the body servo updates less often to save CPU on slower Pis. "ease" is
+        # given per 30 ms, so it's rescaled to keep the same speed whatever the period.
+        self.step = settings.get("step", self.STEP)
+        ease = settings.get("ease", self.EASE)
+        self.ease = 1 - (1 - ease) ** (self.step / self.STEP)
+        self.written = [None, None]  # last value sent to each servo, to skip repeats
         self.active = enabled and settings["enabled"]
         if not self.active:
             return
@@ -499,26 +530,44 @@ class Eyes:
         self.release()
 
     def new_target(self):
-        """A random spot within the allowed range, never too close to the last one."""
-        while True:
+        """A random spot within the allowed range, usually not too close to the last one.
+
+        The minimum jump scales with the range (a fixed 0.25 could never be met with a small
+        range starting from centre, which looped forever and starved the audio), and the
+        number of tries is capped.
+        """
+        min_jump = min(0.25, 0.5 * (self.s["pan_range"] + self.s["tilt_range"]))
+        for _ in range(20):
             target = [self.rng.uniform(-1, 1) * self.s["pan_range"],
                       self.rng.uniform(-1, 1) * self.s["tilt_range"]]
-            if abs(target[0] - self.target[0]) + abs(target[1] - self.target[1]) > 0.25 \
-                    or self.s["pan_range"] + self.s["tilt_range"] < 0.25:
-                return target
+            if abs(target[0] - self.target[0]) + abs(target[1] - self.target[1]) > min_jump:
+                break
+        return target
+
+    MIN_CHANGE = 0.004  # smaller moves than this (a few microseconds of pulse) aren't sent
 
     def write(self):
+        """Send the current position, skipping servos whose value barely changed: each update
+        is several round trips to pigpiod, which on a Pi 3 can starve the audio."""
         pan = -self.pos[0] if self.s["pan_reverse"] else self.pos[0]
         tilt = -self.pos[1] if self.s["tilt_reverse"] else self.pos[1]
-        if self.pan is not None and self.drive["pan"]:
-            self.pan.value = max(-1.0, min(1.0, pan))
-        if self.tilt is not None and self.drive["tilt"]:
-            self.tilt.value = max(-1.0, min(1.0, tilt))
+        for i, (servo, axis, value) in enumerate(((self.pan, "pan", pan), (self.tilt, "tilt", tilt))):
+            if servo is None or not self.drive[axis]:
+                continue
+            value = max(-1.0, min(1.0, value))
+            last = self.written[i]
+            if last is not None and abs(value - last) < self.MIN_CHANGE and value != self.target[i]:
+                continue
+            if last is not None and value == last:
+                continue
+            servo.value = value
+            self.written[i] = value
 
     def release(self):
         for servo in (self.pan, self.tilt):
             if servo is not None:
                 servo.value = None
+        self.written = [None, None]
 
     def step_towards_target(self):
         moved = False
@@ -554,7 +603,7 @@ class Eyes:
                 if not self.step_towards_target() and now - idle_since > 0.5:
                     self.release()
                     centred = True
-            time.sleep(self.STEP)
+            time.sleep(self.step)
         self.target = [0.0, 0.0]
         self.pos = [0.0, 0.0]
         self.write()
@@ -586,7 +635,7 @@ def eye_test(eyes, which="both"):
         eyes.target = [pan * s["pan_range"], tilt * s["tilt_range"]]
         for _ in range(25):
             eyes.step_towards_target()
-            time.sleep(eyes.STEP)
+            time.sleep(eyes.step)
         time.sleep(0.3)
     eyes.release()
 
@@ -703,7 +752,7 @@ class TalkingProp:
         if len(samples):
             self.last_audio_time = time.monotonic()
             if mouth is not None:
-                mouth.move(mouth.target(samples))
+                getattr(mouth, "request", mouth.move)(mouth.target(samples))
             if self.args.debug:
                 self.reply_volumes.append(self.jaw.volume(samples))
         if len(chunk) < want:
@@ -916,7 +965,9 @@ class TalkingProp:
                 on_close=self.on_close,
                 on_error=self.on_error,
             )
-            self.ws.run_forever(ping_interval=20, ping_timeout=10)
+            # The audio arrives as large base64 text frames; websocket-client checks their UTF-8
+            # byte by byte in pure Python, which on a Pi 3 hogs the CPU and makes speech stutter.
+            self.ws.run_forever(ping_interval=20, ping_timeout=10, skip_utf8_validation=True)
             self.connected.clear()
             if not self.stop.is_set():
                 print("Disconnected; retrying in 3 seconds")
@@ -1074,7 +1125,7 @@ class TalkingProp:
             if len(frames) == 0 or self.song_stop.is_set():
                 finished.set()
                 return (b"\x00" * frame_count * out_channels * 2, pyaudio.paComplete)
-            self.jaw.move(self.jaw.target(frames[:, jaw_index]))
+            self.jaw.request(self.jaw.target(frames[:, jaw_index]))
             if channels == 2 and song["output"] == "mix":  # one speaker: hear voice and music together
                 mono = (frames.astype(np.int32).sum(axis=1) // 2).astype(np.int16)
                 frames = np.repeat(mono[:, None], 2, axis=1)
