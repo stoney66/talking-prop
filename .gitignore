@@ -1,7 +1,10 @@
 # Your own settings and secrets
 brave_key.txt
+persona.txt
 config.ini
+duo.ini
 config-*.ini
+persona-*.txt
 .env
 
 # Python

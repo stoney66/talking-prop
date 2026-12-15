@@ -21,6 +21,7 @@ A Raspberry Pi handles the microphone, speaker and servo. All the heavy work (sp
 - [Run it](#run-it)
 - [Moving eye](#moving-eye)
 - [Moving body](#moving-body)
+- [Duo mode](#duo-mode)
 - [Second prop on the same Pi](#second-prop-on-the-same-pi)
 - [Sidekick parrot](#sidekick-parrot)
 - [Song mode](#song-mode)
@@ -334,6 +335,32 @@ python3 talking_prop.py --body-test
 - **`speed`**: how quickly it moves to each spot; 0.05 is slow and smooth, 0.35 is snappy.
 - **`min_hold`/`max_hold`**: seconds it holds each spot.
 - **`reverse = ON`** flips the direction.
+- **`update`**: seconds between servo updates (default 0.06). On a Pi 3, if speech stutters while the body moves, raise it to 0.1.
+
+## Duo mode
+
+Two characters on one Pi, such as Tom Servo and Crow, each with its own voice, personality, mouth and body servo, sharing one mic and one speaker. Ask "Crow, what's your favorite movie?" and Crow answers; with no name in the first few words, either one may answer. After an answer the other sometimes chimes in with a one-liner (once per question, so they never ping-pong). Each is told what the other said, so they can tease each other.
+
+**Server.** One s2s server with `--num_pipelines 2` (one session per character; each pipeline loads its own models, about 5 GB of VRAM each with the 1.7B TTS). Each character's voice is a reference clip the client names by its path inside the container. All clips must say *exactly* the server's `--qwen3_tts_ref_text`, or that voice babbles. Make a clip from an existing Piper voice by having it read that sentence:
+
+```bash
+echo "<the exact --qwen3_tts_ref_text>" | docker exec -i piper /usr/src/.venv/bin/piper \
+    --model /data/Crow-MST3K.onnx --output_file /data/crow.wav
+cp ~/piper/voices/crow.wav ~/speech-to-speech/cache/crow.wav     # = /root/.cache/crow.wav in the container
+```
+
+**Pi.** Each character has its own servo config (mouth in `[SERVO]`/`[PINS]`, body in `[BODY]`) on separate GPIOs; e.g. Tom on 18/19 and Crow on 12/13.
+
+```bash
+cp duo.example.ini duo.ini                       # set url, aliases, voices
+cp config.crow.example.ini config-crow.ini       # set Crow's pulses
+cp persona.crow.example.txt persona-crow.txt
+python3 talking_prop.py --config config-crow.ini --jaw-test
+python3 talking_prop.py --config config-crow.ini --body-test
+python3 duo.py --duo duo.ini --language auto --debug
+```
+
+Add the speech recogniser's usual mishearings of each name to `aliases` (`--debug` prints who answers and why). `chime_chance` (0 to 1) sets how often the other chimes in. To run it at boot, install `duo.service` (and disable the single-prop service, since only one can use the mic and speaker).
 
 ## Second prop on the same Pi
 

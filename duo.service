@@ -1,0 +1,20 @@
+# systemd unit for duo mode (duo.py). Run only one of talking-prop, tomservo or duo at a time.
+# Edit User and WorkingDirectory (the server url is in duo.ini), then:
+#   sudo cp duo.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now duo
+
+[Unit]
+Description=Duo mode: two talking props on one Pi
+After=network-online.target pigpiod.service sound.target
+Wants=network-online.target
+
+[Service]
+User=jstone
+WorkingDirectory=/home/jstone/talking-prop
+ExecStart=/usr/bin/python3 -u duo.py --duo duo.ini --language auto
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

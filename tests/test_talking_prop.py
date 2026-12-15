@@ -742,3 +742,62 @@ def test_parrot_respects_chance_and_visitors():
 def test_parrot_mentioned_in_captain_instructions():
     prop, _, _, _ = parrot_prop()
     assert "Polly" in prop.session_update()["session"]["instructions"]
+
+
+def test_mover_skips_tiny_and_repeated_servo_writes():
+    cfg = tp.load_body_config("/nonexistent.ini")
+    cfg["enabled"] = True
+    body = tp.Eyes(cfg, enabled=False)
+    body.active = True
+    body.pan = FakeServo()
+    assert body.step == 0.06 and abs(body.ease - (1 - 0.85 ** 2)) < 1e-9  # same speed per second
+    body.target = [0.5, 0.0]
+    body.pos = [0.2, 0.0]
+    body.write()
+    body.write()                      # unchanged: not sent again
+    body.pos = [0.202, 0.0]
+    body.write()                      # tiny move: skipped
+    body.pos = [0.5, 0.0]
+    body.write()                      # reaching the target is always sent
+    assert body.pan.history == [0.2, 0.5]
+
+
+def test_jaw_request_moves_servo_off_the_audio_thread():
+    jaw = tp.Jaw(tp.load_chatterpi_config("/nonexistent.ini"), enabled=False)
+    jaw.request(40)                       # no servo: moves at once (tests and --no-servo)
+    assert jaw.last_angle == 40
+
+    class SlowServo:
+        def __init__(self):
+            self.calls = []
+
+        @property
+        def angle(self):
+            return None
+
+        @angle.setter
+        def angle(self, value):
+            time.sleep(0.05)              # a slow pigpiod round trip
+            self.calls.append(value)
+
+    jaw.servo = SlowServo()
+    start = time.monotonic()
+    for angle in (10, 20, 30):
+        jaw.request(angle)
+    assert time.monotonic() - start < 0.03  # the caller never waits for the servo
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and (not jaw.servo.calls or jaw.servo.calls[-1] != 30):
+        time.sleep(0.01)
+    assert jaw.servo.calls[-1] == 30 and len(jaw.servo.calls) <= 3  # latest position wins
+
+
+def test_new_target_never_loops_forever_with_small_ranges():
+    import random
+    for pan_range in (0.0, 0.1, 0.25, 0.3, 0.8):
+        cfg = tp.load_body_config("/nonexistent.ini")
+        cfg["pan_range"] = pan_range
+        body = tp.Eyes(cfg, enabled=False, rng=random.Random(1))
+        for _ in range(50):
+            target = body.new_target()   # used to hang at pan_range 0.25 from centre
+            assert abs(target[0]) <= pan_range + 1e-9 and target[1] == 0
+            body.target = target
